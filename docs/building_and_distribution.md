@@ -229,6 +229,18 @@ Use a full `cmake --install` to assemble the distribution. Packaging requires
 the Windows SDK `mt.exe` selected by CMake to update the installed executable's
 manifest before distribution signing.
 
+### Windows x64 installer on GitHub Actions
+
+Enable Actions in the fork, then push to `build-v0.5.4.3`. The
+[Windows Release Installer](../.github/workflows/windows-installer.yml) workflow
+uses the `windows-release` preset with CUDA 12.8 and packages the full portable
+install with Inno Setup. It tests silent installation and removal, not GPU execution.
+
+Download the artifact from the successful run within seven days. Extract the
+unsigned `LichtFeld-Studio-<version>-windows-x64-Setup.exe` and its SHA-256 file.
+Setup installs for the current user and adds a Start menu shortcut. This workflow
+does not publish a GitHub Release or require upstream storage credentials.
+
 ## CMake Options
 
 | Option | Default | Description |

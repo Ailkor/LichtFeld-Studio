@@ -1,0 +1,106 @@
+name: Windows Release Installer
+
+on:
+  push:
+    branches: [build-v0.5.4.3]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-installer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CUDA_PATH: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8
+      VCVARS: C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install CUDA Toolkit 12.8
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda.exe'
+          curl.exe -fL --retry 3 -o $installer https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $process = Start-Process $installer -ArgumentList '-y -s -accepteula -toolkit -override -noDisplayDriver' -Wait -PassThru
+          Remove-Item $installer
+          if ($process.ExitCode -notin 0, 3010) { throw "CUDA setup failed: $($process.ExitCode)" }
+          & "$env:CUDA_PATH\bin\nvcc.exe" --version
+          "$env:CUDA_PATH\bin" >> $env:GITHUB_PATH
+          "CUDA_PATH_V12_8=$env:CUDA_PATH" >> $env:GITHUB_ENV
+
+      - name: Bootstrap vcpkg and seed pinned patches
+        env:
+          VCPKG_DOWNLOADS: ${{ runner.temp }}\vcpkg-downloads
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-cache
+        run: |
+          New-Item -ItemType Directory -Force $env:VCPKG_DOWNLOADS, $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          "VCPKG_DOWNLOADS=$env:VCPKG_DOWNLOADS" >> $env:GITHUB_ENV
+          "VCPKG_DEFAULT_BINARY_CACHE=$env:VCPKG_DEFAULT_BINARY_CACHE" >> $env:GITHUB_ENV
+          Copy-Item .github/vcpkg-downloads/*.patch $env:VCPKG_DOWNLOADS
+          git clone https://github.com/microsoft/vcpkg.git ..\vcpkg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ..\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Restore vcpkg binaries
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: windows-2022-x64-release-${{ hashFiles('vcpkg*.json', '.github/overlays/**', 'cmake/triplets/release-only/x64-windows.cmake') }}
+          restore-keys: windows-2022-x64-release-
+
+      - name: Configure, build and stage Release
+        shell: cmd
+        run: |
+          call "%VCVARS%" || exit /b 1
+          for %%I in ("..\vcpkg") do set "VCPKG_ROOT=%%~fI"
+          python tools\ci_retry_configure.py -- cmake --preset windows-release -B b -DBUILD_PORTABLE=ON -DBUILD_PYTHON_STUBS=OFF -DLFS_VCPKG_CLEAN_AFTER_BUILD=ON
+          if errorlevel 1 exit /b 1
+          set "PATH=%CD%\b\vcpkg_installed\x64-windows\bin;%PATH%"
+          cmake --build b --parallel %NUMBER_OF_PROCESSORS% || exit /b 1
+          mkdir dist\bin
+          copy /Y "%VCToolsRedistDir%x64\Microsoft.VC143.CRT\*.dll" dist\bin\ || exit /b 1
+          cmake --install b --config Release --prefix "%CD%\dist"
+
+      - name: Compile Inno Setup installer
+        id: package
+        run: |
+          $version = (Get-Item dist\LichtFeld-Studio.exe).VersionInfo.FileVersion
+          if ($version -notmatch '^\d+(\.\d+){1,3}$') { throw "Invalid application version: $version" }
+          $name = "LichtFeld-Studio-$version-windows-x64-Setup"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=$version" "/F$name" scripts\windows-installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash "installer\$name.exe" -Algorithm SHA256).Hash
+          "$hash  $name.exe" | Set-Content "installer\$name.exe.sha256" -Encoding ascii
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+      - name: Test silent installation and removal
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'LichtFeld Studio'
+          $silent = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
+          $setup = Start-Process 'installer\${{ steps.package.outputs.name }}.exe' -ArgumentList "$silent /DIR=`"$target`"" -Wait -PassThru
+          if ($setup.ExitCode) { throw "Installation failed: $($setup.ExitCode)" }
+          foreach ($file in 'LichtFeld-Studio.exe', 'bin\bin.manifest', 'bin\cudart64*.dll', 'bin\python312.dll', 'THIRD-PARTY-LICENSES.md') {
+            if (!(Test-Path "$target\$file" -PathType Leaf)) { throw "Missing installed file: $file" }
+          }
+          $uninstall = Start-Process "$target\unins000.exe" -ArgumentList $silent -Wait -PassThru
+          if ($uninstall.ExitCode -or (Test-Path "$target\LichtFeld-Studio.exe")) { throw 'Uninstall failed' }
+
+      - name: Upload installer and SHA256
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: installer/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
